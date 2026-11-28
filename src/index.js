@@ -821,4 +821,103 @@ app.post('/auth/google/mail/send', async (c) => {
   }
 });
 
+
+// Send ONE plain-text email from the customer's own mailbox, whichever provider
+// they connected (google | microsoft | zoho). The older /auth/google/mail/send
+// route is left as is for existing callers.
+async function sendViaMicrosoft(accessToken, to, subject, text) {
+  const res = await fetch('https://graph.microsoft.com/v1.0/me/sendMail', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message: {
+        subject,
+        body: { contentType: 'Text', content: text },
+        toRecipients: [{ emailAddress: { address: to } }]
+      },
+      saveToSentItems: true
+    })
+  });
+  if (!res.ok) console.log('MS MAIL SEND ERROR:', res.status, await res.text().catch(() => ''));
+  return { ok: res.ok, status: res.status, id: null };
+}
+
+async function sendViaZoho(accessToken, metadata, to, subject, text) {
+  const accounts = zohoAccountsServer(metadata?.accounts_server) || 'https://accounts.zoho.com';
+  const mailHost = accounts.replace('https://accounts.', 'https://mail.');
+  const headers = { Authorization: `Zoho-oauthtoken ${accessToken}`, 'Content-Type': 'application/json' };
+
+  const accRes = await fetch(`${mailHost}/api/accounts`, { headers });
+  if (!accRes.ok) {
+    console.log('ZOHO ACCOUNTS ERROR:', accRes.status, await accRes.text().catch(() => ''));
+    return { ok: false, status: accRes.status, id: null };
+  }
+  const accJson = await accRes.json().catch(() => ({}));
+  const acc = Array.isArray(accJson?.data) ? accJson.data[0] : null;
+  const from = acc?.primaryEmailAddress || acc?.mailboxAddress || acc?.emailAddress?.[0]?.mailId;
+  if (!acc?.accountId || !from) return { ok: false, status: 502, id: null };
+
+  const res = await fetch(`${mailHost}/api/accounts/${acc.accountId}/messages`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ fromAddress: from, toAddress: to, subject, content: text, mailFormat: 'plaintext' })
+  });
+  if (!res.ok) console.log('ZOHO MAIL SEND ERROR:', res.status, await res.text().catch(() => ''));
+  const json = res.ok ? await res.json().catch(() => ({})) : {};
+  return { ok: res.ok, status: res.status, id: json?.data?.messageId || null };
+}
+
+app.post('/auth/mail/send', async (c) => {
+  if (!connectKeyOk(c)) return c.json({ error: 'unauthorized' }, 401);
+  try {
+    const { userId, provider, to, subject, body } = await c.req.json();
+    if (!userId || !UUID_RE.test(userId)) return c.json({ error: 'missing_userId' }, 400);
+    if (!['google', 'microsoft', 'zoho'].includes(provider)) return c.json({ error: 'bad_provider' }, 400);
+    const toClean = String(to || '').replace(/[\r\n]+/g, ' ').trim();
+    if (!/^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/.test(toClean)) return c.json({ error: 'bad_recipient' }, 400);
+    const subjectClean = String(subject || '').replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
+    const text = String(body || '').slice(0, 5000);
+    if (!subjectClean || !text) return c.json({ error: 'empty_message' }, 400);
+
+    const { accessToken, metadata } = await getValidToken(c.env, userId, provider);
+
+    let result;
+    if (provider === 'google') {
+      const encSubject = /^[\x20-\x7E]*$/.test(subjectClean) ? subjectClean : `=?UTF-8?B?${utf8ToBase64(subjectClean)}?=`;
+      const mime = [
+        `To: ${toClean}`,
+        `Subject: ${encSubject}`,
+        'MIME-Version: 1.0',
+        'Content-Type: text/plain; charset="UTF-8"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        utf8ToBase64(text).replace(/.{76}/g, '$&\r\n')
+      ].join('\r\n');
+      const raw = utf8ToBase64(mime).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ raw })
+      });
+      if (!res.ok) console.log('MAIL SEND ERROR:', res.status, await res.text().catch(() => ''));
+      const sent = res.ok ? await res.json().catch(() => ({})) : {};
+      result = { ok: res.ok, status: res.status, id: sent.id || null };
+    } else if (provider === 'microsoft') {
+      result = await sendViaMicrosoft(accessToken, toClean, subjectClean, text);
+    } else {
+      result = await sendViaZoho(accessToken, metadata, toClean, subjectClean, text);
+    }
+
+    if (!result.ok) {
+      // 401/403 = token or missing mail-send permission; anything else = provider trouble
+      return c.json({ error: 'send_failed', provider_status: result.status }, result.status === 401 || result.status === 403 ? 403 : 502);
+    }
+    return c.json({ ok: true, id: result.id });
+  } catch (err) {
+    if (err.notFound) return c.json({ error: 'no_connection_found' }, 404);
+    console.log('MAIL SEND ERROR:', err.data || err.message);
+    return c.json({ error: err.data?.error === 'invalid_grant' ? 'token_expired' : 'send_failed' }, err.data?.error === 'invalid_grant' ? 401 : 500);
+  }
+});
+
 export default app;
