@@ -13,6 +13,21 @@ const providers = {
       "https://www.googleapis.com/auth/calendar.calendars.readonly", // read calendar list
       "https://www.googleapis.com/auth/gmail.send"                // send email
     ],
+    // Asking for only what a feature needs: "need=calendar" or "need=mail" on /auth/google/start requests just that
+    // group (plus identity), and Google adds it to whatever the user already granted. Without "need" we ask for everything.
+    identityScopes: [
+      "openid",
+      "https://www.googleapis.com/auth/userinfo.profile",
+      "https://www.googleapis.com/auth/userinfo.email"
+    ],
+    scopeGroups: {
+      calendar: [
+        "https://www.googleapis.com/auth/calendar.events",
+        "https://www.googleapis.com/auth/calendar.freebusy",
+        "https://www.googleapis.com/auth/calendar.calendars.readonly"
+      ],
+      mail: ["https://www.googleapis.com/auth/gmail.send"]
+    },
     accessType: "offline",
     prompt: "consent",
     redirectUri: `${BASE_URL}/auth/google/callback`
@@ -79,3 +94,17 @@ const providers = {
 };
 
 export default providers;
+
+// Which scopes to request for this start. Returns { scopes, incremental }.
+export function scopesForStart(config, need) {
+  if (config && config.scopeGroups && need && Object.prototype.hasOwnProperty.call(config.scopeGroups, need)) {
+    return { scopes: [...(config.identityScopes || []), ...config.scopeGroups[need]], incremental: true };
+  }
+  return { scopes: config ? config.scopes : [], incremental: false };
+}
+
+// What the connection can actually do: everything granted before plus what was just granted.
+export function mergeScopes(previous, grantedNow) {
+  if (!grantedNow || !grantedNow.length) return null;
+  return Array.from(new Set([...(previous || []), ...grantedNow]));
+}

@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import providers from './providers.js';
+import providers, { scopesForStart, mergeScopes } from './providers.js';
 
 const app = new Hono();
 
@@ -134,7 +134,9 @@ app.get('/auth/:provider/start', async (c) => {
       })
     });
 
-    const scope = Array.isArray(config.scopes) ? config.scopes.join(config.scopeSeparator || ' ') : '';
+    // need=calendar | mail asks Google for just that group; Google adds it to what the user already granted.
+    const { scopes: startScopes, incremental } = scopesForStart(config, c.req.query('need'));
+    const scope = Array.isArray(startScopes) ? startScopes.join(config.scopeSeparator || ' ') : '';
 
     const url =
       `${config.authUrl}?client_id=${clientId}` +
@@ -143,6 +145,7 @@ app.get('/auth/:provider/start', async (c) => {
       `&scope=${encodeURIComponent(scope)}` +
       `&access_type=${config.accessType || 'offline'}` +
       `&prompt=${config.prompt || 'consent'}` +
+      (incremental ? '&include_granted_scopes=true' : '') +
       `&state=${state}`;
 
     return c.redirect(url);
@@ -364,6 +367,21 @@ app.get('/auth/:provider/callback', async (c) => {
       return c.redirect(`${DASHBOARD_BASE_URL}${returnPath}?status=token_missing`);
     }
 
+    // Remember what the user actually ticked on the consent screen (they can untick boxes), carrying forward earlier grants.
+    const grantedNow = typeof tokens.scope === 'string' ? tokens.scope.split(/[\s,]+/).filter(Boolean) : null;
+    let scopes = grantedNow;
+    if (grantedNow) {
+      try {
+        const prev = await fetchJson(
+          `${env.SUPABASE_URL}/rest/v1/oauth_connections?user_id=eq.${userId}&provider=eq.${provider}&select=metadata&order=created_at.desc&limit=5`,
+          { headers: sbHeaders(env) }
+        );
+        const old = (prev || []).flatMap((r) => (Array.isArray(r?.metadata?.scopes) ? r.metadata.scopes : []));
+        scopes = mergeScopes(old, grantedNow);
+      } catch (e) { scopes = grantedNow; }
+    }
+    const savedMetadata = { ...(connectionMetadata || {}), ...(scopes ? { scopes } : {}) };
+
     try {
       await fetchJson(`${env.SUPABASE_URL}/rest/v1/oauth_connections`, {
         method: 'POST',
@@ -377,7 +395,7 @@ app.get('/auth/:provider/callback', async (c) => {
           status: 'active',
           // Only sent when there is something to store, so providers that
           // don't need it work even before the metadata column exists.
-          ...(connectionMetadata ? { metadata: connectionMetadata } : {})
+          ...(Object.keys(savedMetadata).length ? { metadata: savedMetadata } : {})
         })
       });
     } catch (dbErr) {
