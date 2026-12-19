@@ -1,4 +1,4 @@
-const BASE_URL = "https://oauth.knoxified.org";
+const BASE_URL = "https://oauth.knoxified.app";
 
 const providers = {
   google: {

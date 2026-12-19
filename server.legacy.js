@@ -184,7 +184,7 @@ async function getValidGoogleToken(userId) {
  * CALLBACK (UNCHANGED + DEBUG LOG ADDED)
  */
 app.get('/auth/:provider/callback', async (req, res) => {
-  const DASHBOARD_BASE_URL = 'https://dashboard.knoxified.org';
+  const DASHBOARD_BASE_URL = 'https://dashboard.knoxified.app';
   // Default used only if we fail before we can look up the session (so we
   // still have somewhere safe to send the user back to).
   let returnPath = '/integrations';
